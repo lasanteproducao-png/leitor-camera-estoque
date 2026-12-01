@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#1c140c">
+  <title>Leitor de Código - LaSanté</title>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    :root { color-scheme: dark; --bg:#100b07; --card:#241a10; --text:#f3e9da; --muted:#b7a795; --accent:#d97706; --green:#22c55e; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; padding:18px; display:flex; align-items:center; justify-content:center; background:linear-gradient(160deg,#1c140c 0%,#0f0a06 100%); color:var(--text); font-family:Arial, sans-serif; }
+    main { width:100%; max-width:560px; padding:18px; background:var(--card); border:1px solid rgba(255,255,255,.14); border-radius:20px; box-shadow:0 18px 50px rgba(0,0,0,.5); }
+    header { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px; }
+    h1 { margin:0; font-size:17px; font-weight:900; text-transform:uppercase; }
+    button { border:0; border-radius:999px; padding:12px 18px; font-weight:800; cursor:pointer; }
+    #fechar { width:42px; height:42px; padding:0; color:#fff; background:#171009; border:1px solid rgba(255,255,255,.12); font-size:22px; }
+    #status { min-height:38px; margin:8px 0 12px; color:var(--muted); font-size:14px; line-height:1.45; text-align:center; }
+    #reader { width:100%; min-height:260px; overflow:hidden; border-radius:15px; background:#000; }
+    #reader video { width:100% !important; max-width:100% !important; object-fit:cover !important; }
+    #reader img { display:none !important; }
+    .actions { display:flex; gap:10px; margin-top:14px; }
+    .actions button { flex:1; }
+    #tentar { background:var(--accent); color:#1a1206; }
+    #cancelar { background:#171009; color:var(--text); border:1px solid rgba(255,255,255,.12); }
+    footer { margin-top:12px; color:var(--muted); font-size:12px; line-height:1.45; text-align:center; }
+    @media (max-width:420px) { body { padding:10px; } main { padding:13px; } #reader { min-height:230px; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Leitura de código</h1>
+      <button id="fechar" type="button" aria-label="Fechar">×</button>
+    </header>
+    <div id="status">Iniciando a câmera traseira...</div>
+    <div id="reader"></div>
+    <div class="actions">
+      <button id="tentar" type="button">Tentar novamente</button>
+      <button id="cancelar" type="button">Cancelar</button>
+    </div>
+    <footer>Aponte a câmera para o código de barras ou QR Code. Quando reconhecer, o conteúdo será enviado automaticamente ao lançamento.</footer>
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+
+      var parametros = new URLSearchParams(window.location.search);
+      var token = parametros.get('token') || '';
+      var leitor = null;
+      var iniciando = false;
+      var finalizado = false;
+      var statusEl = document.getElementById('status');
+      var botaoTentar = document.getElementById('tentar');
+
+      function enviarAoAplicativo(tipo, dados) {
+        if (!window.opener || window.opener.closed) return;
+        var mensagem = Object.assign({ canal: 'LS_CAMERA_SCANNER', tipo: tipo, token: token }, dados || {});
+        // A página principal valida a janela de origem e o token único da sessão.
+        window.opener.postMessage(mensagem, '*');
+      }
+
+      function mostrarStatus(texto) { statusEl.textContent = texto; }
+
+      function formatosAceitos() {
+        var F = Html5QrcodeSupportedFormats;
+        return [F.QR_CODE, F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.CODE_39, F.CODE_93, F.CODE_128, F.ITF, F.CODABAR, F.DATA_MATRIX, F.PDF_417, F.AZTEC];
+      }
+
+      function configLeitura() {
+        return {
+          fps: 12,
+          aspectRatio: 1,
+          disableFlip: false,
+          qrbox: function (largura, altura) {
+            var w = Math.floor(largura * 0.90);
+            var h = Math.floor(Math.min(altura * 0.82, w));
+            return { width: w, height: h };
+          }
+        };
+      }
+
+      function erroAmigavel(erro) {
+        var nome = erro && erro.name ? String(erro.name) : '';
+        var msg = erro && erro.message ? String(erro.message) : String(erro || '');
+        var texto = (nome + ' ' + msg).toLowerCase();
+
+        if (nome === 'NotAllowedError' || nome === 'PermissionDeniedError' || texto.indexOf('permission denied') >= 0 || texto.indexOf('notallowederror') >= 0) {
+          return 'A permissão da câmera foi negada. No navegador, toque no ícone ao lado do endereço do site, abra as permissões e permita Câmera. Depois clique em “Tentar novamente”.';
+        }
+        if (nome === 'NotFoundError' || texto.indexOf('no camera') >= 0 || texto.indexOf('device not found') >= 0) {
+          return 'Nenhuma câmera foi encontrada neste aparelho.';
+        }
+        if (nome === 'NotReadableError' || texto.indexOf('could not start video source') >= 0) {
+          return 'A câmera parece estar sendo usada por outro aplicativo. Feche outros aplicativos que usam a câmera e tente novamente.';
+        }
+        if (nome === 'SecurityError' || texto.indexOf('secure context') >= 0) {
+          return 'Este leitor precisa ser aberto por um endereço HTTPS. Confira se o site externo foi publicado com HTTPS.';
+        }
+        return 'Não foi possível iniciar a câmera. ' + (msg || 'Confira a permissão de câmera do site e tente novamente.');
+      }
+
+      async function pararLeitor_() {
+        var atual = leitor;
+        leitor = null;
+        if (atual) {
+          try { if (atual.isScanning) await atual.stop(); } catch (e) { /* ignora parada */ }
+          try { await atual.clear(); } catch (e2) { /* ignora limpeza */ }
+        }
+      }
+
+      async function codigoEncontrado(texto) {
+        if (finalizado) return;
+        texto = String(texto || '').trim();
+        if (!texto) return;
+        finalizado = true;
+        mostrarStatus('Código identificado! Enviando ao lançamento...');
+        botaoTentar.disabled = true;
+        await pararLeitor_();
+        enviarAoAplicativo('resultado', { valor: texto });
+        setTimeout(function () { window.close(); }, 250);
+      }
+
+      async function iniciarCamera() {
+        if (iniciando || finalizado) return;
+        iniciando = true;
+        botaoTentar.disabled = true;
+        mostrarStatus('Solicitando acesso à câmera...');
+        await pararLeitor_();
+
+        if (!token) {
+          mostrarStatus('Sessão inválida. Feche esta janela e abra a câmera pelo botão do aplicativo.');
+          iniciando = false;
+          botaoTentar.disabled = false;
+          return;
+        }
+        if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          var msgSeguro = 'O navegador não liberou a câmera nesta página. O leitor precisa estar publicado em um endereço HTTPS seguro.';
+          mostrarStatus(msgSeguro);
+          enviarAoAplicativo('erro', { mensagem: msgSeguro });
+          iniciando = false;
+          botaoTentar.disabled = false;
+          return;
+        }
+        if (typeof Html5Qrcode === 'undefined' || typeof Html5QrcodeSupportedFormats === 'undefined') {
+          mostrarStatus('A biblioteca de leitura não carregou. Verifique a internet e atualize esta página.');
+          iniciando = false;
+          botaoTentar.disabled = false;
+          return;
+        }
+
+        var leitorAtual = new Html5Qrcode('reader', { verbose: false, formatsToSupport: formatosAceitos() });
+        leitor = leitorAtual;
+        var retornoErro = function () { /* Um frame sem código é normal; continua lendo. */ };
+        try {
+          await leitorAtual.start({ facingMode: 'environment' }, configLeitura(), codigoEncontrado, retornoErro);
+          mostrarStatus('Câmera ativa. Aponte para o código de barras ou QR Code.');
+        } catch (erroInicial) {
+          try { await leitorAtual.clear(); } catch (e) { /* ignora */ }
+          if (leitor === leitorAtual) leitor = null;
+
+          try {
+            mostrarStatus('Tentando localizar a câmera traseira...');
+            var cameras = await Html5Qrcode.getCameras();
+            if (!cameras || !cameras.length) throw erroInicial;
+            var traseira = cameras.find(function (c) { return /back|rear|environment|traseira|tras/i.test(c.label || ''); }) || cameras[cameras.length - 1];
+            var alternativo = new Html5Qrcode('reader', { verbose: false, formatsToSupport: formatosAceitos() });
+            leitor = alternativo;
+            await alternativo.start(traseira.id, configLeitura(), codigoEncontrado, retornoErro);
+            mostrarStatus('Câmera ativa. Aponte para o código de barras ou QR Code.');
+          } catch (erroFinal) {
+            if (leitor) {
+              try { await leitor.clear(); } catch (e2) { /* ignora */ }
+              leitor = null;
+            }
+            var explicacao = erroAmigavel(erroFinal || erroInicial);
+            mostrarStatus(explicacao);
+          }
+        } finally {
+          iniciando = false;
+          botaoTentar.disabled = false;
+        }
+      }
+
+      function cancelar() {
+        finalizado = true;
+        pararLeitor_().finally(function () {
+          enviarAoAplicativo('cancelado');
+          window.close();
+        });
+      }
+
+      document.getElementById('fechar').addEventListener('click', cancelar);
+      document.getElementById('cancelar').addEventListener('click', cancelar);
+      botaoTentar.addEventListener('click', iniciarCamera);
+
+      window.addEventListener('beforeunload', function () {
+        try { if (leitor && leitor.isScanning) leitor.stop(); } catch (e) { /* ignora */ }
+      });
+
+      // Abre a câmera automaticamente ao carregar a página externa.
+      iniciarCamera();
+    })();
+  </script>
+</body>
+</html>
